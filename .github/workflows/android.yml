@@ -1,0 +1,249 @@
+name: Android CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat/mobile-app
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Gradle project requirements
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f mobile/package.json
+          test -f mobile/app.json
+          test -f mobile/package-lock.json
+          test -f mobile/modules/phone-care/android/build.gradle
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 platforms;android-36 build-tools;35.0.0 build-tools;36.0.0'
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Typecheck and run JavaScript tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Fetch native wake library
+        run: npm run wake
+
+      - name: Generate native Android project
+        run: CI=1 npx expo prebuild --platform android
+
+      - name: Validate generated Android manifest and XML
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          android = Path("android/app/src/main")
+          phone_care = Path("modules/phone-care/android/src/main")
+          manifest = ElementTree.parse(android / "AndroidManifest.xml").getroot()
+          module_manifest = ElementTree.parse(phone_care / "AndroidManifest.xml").getroot()
+          namespace = "{http://schemas.android.com/apk/res/android}"
+          application = manifest.find("application")
+          module_application = module_manifest.find("application")
+          if application is None or module_application is None:
+              raise SystemExit("Generated AndroidManifest.xml has no application element")
+
+          activities = {
+              element.get(namespace + "name")
+              for element in application.findall("activity")
+          }
+          if ".AssistantActivity" not in activities:
+              raise SystemExit("Generated AndroidManifest.xml is missing .AssistantActivity")
+          assistant_activity = next(
+              element
+              for element in application.findall("activity")
+              if element.get(namespace + "name") == ".AssistantActivity"
+          )
+          if assistant_activity.get(namespace + "theme") != "@style/UltronAssistant":
+              raise SystemExit("Assistant activity is missing its UltronAssistant theme")
+          if application.get(namespace + "networkSecurityConfig") != "@xml/network_security_config":
+              raise SystemExit("Generated application is missing its network security config")
+
+          services = {
+              element.get(namespace + "name"): element
+              for element in module_application.findall("service")
+          }
+          required_services = {
+              "expo.modules.phonecare.UltronVoiceInteractionService":
+                  "android.permission.BIND_VOICE_INTERACTION",
+              "expo.modules.phonecare.UltronVoiceInteractionSessionService":
+                  "android.permission.BIND_VOICE_INTERACTION",
+              "expo.modules.phonecare.UltronRecognitionService":
+                  "android.permission.BIND_SPEECH_RECOGNITION",
+          }
+          for name, permission in required_services.items():
+              service = services.get(name)
+              if service is None or service.get(namespace + "exported") != "true":
+                  raise SystemExit(f"Phone-care manifest is missing exported service {name}")
+              if service.get(namespace + "permission") != permission:
+                  raise SystemExit(f"Phone-care service {name} has an unexpected binding permission")
+
+          voice_service = services["expo.modules.phonecare.UltronVoiceInteractionService"]
+          voice_metadata = next(
+              (
+                  element
+                  for element in voice_service.findall("meta-data")
+                  if element.get(namespace + "name") == "android.voice_interaction"
+              ),
+              None,
+          )
+          if voice_metadata is None or voice_metadata.get(namespace + "resource") != "@xml/voice_interaction_service":
+              raise SystemExit("Voice interaction service has an invalid metadata resource")
+
+          for resource_root in (android / "res", phone_care / "res"):
+              for path in resource_root.rglob("*.xml"):
+                  ElementTree.parse(path)
+
+          voice = ElementTree.parse(phone_care / "res/xml/voice_interaction_service.xml").getroot()
+          if voice.get(namespace + "sessionService") not in required_services:
+              raise SystemExit("Voice interaction metadata has an invalid session service")
+          if voice.get(namespace + "recognitionService") not in required_services:
+              raise SystemExit("Voice interaction metadata has an invalid recognition service")
+          if voice.get(namespace + "supportsLaunchVoiceAssistFromKeyguard") != "true":
+              raise SystemExit("Voice interaction metadata must allow launching from keyguard")
+
+          network = ElementTree.parse(android / "res/xml/network_security_config.xml").getroot()
+          base = network.find("base-config")
+          local = network.find("domain-config")
+          if base is None or base.get("cleartextTrafficPermitted") != "false":
+              raise SystemExit("Network security config must deny cleartext by default")
+          if local is None or local.get("cleartextTrafficPermitted") != "true":
+              raise SystemExit("Network security config must retain the local cleartext exception")
+          if base.find("domain-config") is not None:
+              raise SystemExit("Network security domain-config must not be nested in base-config")
+          print("Generated Android manifest and XML resources are well-formed")
+          PY
+
+      - name: Run native unit tests
+        run: cd android && ./gradlew :phone-care:testDebugUnitTest --stacktrace
+
+      - name: Bundle Android JavaScript assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets android/app/src/main/res
+          npx expo export:embed \
+            --platform android \
+            --dev false \
+            --bundle-output android/app/src/main/assets/index.android.bundle \
+            --assets-dest android/app/src/main/res
+          test -s android/app/src/main/assets/index.android.bundle
+          test -n "$(find android/app/src/main/res -type f -print -quit)"
+
+      - name: Prepare Gradle wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f android/gradlew
+          test -f android/gradle/wrapper/gradle-wrapper.jar
+          test -f android/gradle/wrapper/gradle-wrapper.properties
+          chmod +x android/gradlew
+
+      - name: Generate debug keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          test -f "$HOME/.android/debug.keystore"
+
+      - name: Check release resources and lint early
+        run: cd android && ./gradlew :app:processReleaseResources :app:lintVitalRelease --stacktrace
+
+      - name: Copy environment template
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .env.example ] && [ ! -f .env ]; then
+            cp .env.example .env
+          fi
+
+      - name: Prepare optional release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            store="$RUNNER_TEMP/ultron-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$store"
+            chmod 600 "$store"
+            {
+              echo "ULTRON_RELEASE_STORE_FILE=$store"
+              echo "ULTRON_RELEASE_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "ULTRON_RELEASE_KEY_ALIAS=$KEY_ALIAS"
+              echo "ULTRON_RELEASE_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+          else
+            echo "Optional signing secrets are incomplete; using the debug key."
+          fi
+
+      - name: Build release APK
+        run: cd android && ./gradlew :app:assembleRelease --stacktrace -PreactNativeArchitectures=arm64-v8a,armeabi-v7a -Pexpo.useLegacyPackaging=true
+
+      - name: Verify release APK
+        working-directory: .
+        shell: bash
+        run: |
+          test -s mobile/android/app/build/outputs/apk/release/app-release.apk
+          ls -lh mobile/android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: openultron-release-apk
+          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
